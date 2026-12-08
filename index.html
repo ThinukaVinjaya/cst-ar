@@ -1044,9 +1044,12 @@ async function loadFBXModel() {
       fbxWrap.updateMatrixWorld(true);
     }
 
-    // Add realistic contact shadow directly underneath Ghost's boots at tabletop ground
+    // Add full-scale (24cm) ambient contact shadow directly at ground Y = 0 on modelRoot (NOT inside scaled fbxWrap)
+    const existingShadow = modelRoot.getObjectByName('groundContactShadow');
+    if (existingShadow) modelRoot.remove(existingShadow);
     const contactShadow = createContactShadow();
-    fbxWrap.add(contactShadow);
+    contactShadow.name = 'groundContactShadow';
+    modelRoot.add(contactShadow);
 
     // Reveal model now that Ghost is fully positioned and standing upright
     modelRoot.visible = true;
@@ -1112,6 +1115,9 @@ async function startCameraAR() {
     stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
   }
 
+  userHeightOffset = 0;
+  updateHeightBadge();
+
   camStream = stream;
   camVideo.srcObject = stream;
   await camVideo.play();
@@ -1123,16 +1129,17 @@ async function startCameraAR() {
   if (androidSvBtn) androidSvBtn.style.display = 'none';
   if (iosBtn) iosBtn.style.display = 'none';
 
-  // Position camera so Ghost sits naturally on the tabletop in the lower third of the view
-  camera.position.set(0, 0.18, 0.60);
-  controls.target.set(0, 0.06, 0);
+  // Position camera so Ghost's boots rest in the lower tabletop zone of the camera feed, not mid-air
+  camera.position.set(0, 0.30, 0.72);
+  controls.target.set(0, 0.21, 0);
+  controls.enablePan = false;
   controls.update();
 
   modelRoot.position.set(0, userHeightOffset, 0);
   ov.style.display = 'block';
   statusEl.style.display = 'block';
-  statusEl.innerHTML = 'Camera AR active! Drag to rotate, use <b>▼ LOWER / ▲ RAISE</b> to fix to table.';
-  note.textContent = 'Camera AR active! Use on-screen controls to fix Ghost to table.';
+  statusEl.innerHTML = 'Camera AR active! Drag to spin 360°, use <b>▼ LOWER / ▲ RAISE</b> to rest on table.';
+  note.textContent = 'Camera AR active! Use ▼ LOWER / ▲ RAISE to fix Ghost to table.';
 }
 
 function stopCameraAR() {
@@ -1146,9 +1153,12 @@ function stopCameraAR() {
   stage.classList.remove('cam-ar-active');
   ov.style.display = 'none';
   statusEl.style.display = 'none';
+  userHeightOffset = 0;
+  updateHeightBadge();
   modelRoot.position.set(0, 0, 0);
   camera.position.set(0, 0.18, 0.52);
   controls.target.set(0, 0.125, 0);
+  controls.enablePan = true;
   controls.update();
   updateButtons();
 }
@@ -1156,8 +1166,9 @@ exitCamBtn.onclick = stopCameraAR;
 
 // ---- WebXR Immersive Session Runner ----
 let xrSession = null;
-let userHeightOffset = 0; // in meters (-0.40m to +0.40m)
+let userHeightOffset = 0; // in meters (-0.80m to +0.40m)
 let isInteractingWithUI = false;
+let xrSnapToTableCallback = null;
 
 function updateHeightBadge() {
   const badge = $('ar-height-badge');
@@ -1199,7 +1210,7 @@ function stopUIEvt(e) {
 
 lowerBtn.addEventListener('click', (e) => {
   stopUIEvt(e);
-  userHeightOffset = Math.max(-0.40, userHeightOffset - 0.02);
+  userHeightOffset = Math.max(-0.80, userHeightOffset - 0.02);
   updateHeightBadge();
   if (camStream) modelRoot.position.y = userHeightOffset;
 });
@@ -1213,34 +1224,37 @@ raiseBtn.addEventListener('click', (e) => {
 
 snapBtn.addEventListener('click', (e) => {
   stopUIEvt(e);
-  userHeightOffset = Math.max(-0.40, userHeightOffset - 0.04);
+  if (xrSession && typeof xrSnapToTableCallback === 'function') {
+    xrSnapToTableCallback();
+    return;
+  }
+  userHeightOffset = Math.max(-0.80, userHeightOffset - 0.05);
   updateHeightBadge();
   if (camStream) modelRoot.position.y = userHeightOffset;
   statusEl.style.display = 'block';
-  statusEl.textContent = 'Dropped down flush to table surface!';
-  setTimeout(() => { if (statusEl && xrSession) statusEl.style.display = 'none'; }, 2000);
+  statusEl.textContent = 'Dropped down toward table surface!';
+  setTimeout(() => { if (statusEl && (xrSession || camStream)) statusEl.style.display = 'none'; }, 2000);
 });
 
-// Vertical swipe anywhere on screen to smoothly adjust elevation
+// Vertical swipe anywhere on screen in WebXR to smoothly adjust elevation (without fighting OrbitControls in Camera AR)
 let touchStartY = null;
 let touchStartOffset = 0;
 
 window.addEventListener('touchstart', (e) => {
   if (e.target.closest('#ar-elevation-toolbar') || e.target.closest('#exit') || e.target.closest('#exit-cam')) return;
-  if (e.touches.length === 1 && (xrSession || camStream)) {
+  if (e.touches.length === 1 && xrSession) {
     touchStartY = e.touches[0].clientY;
     touchStartOffset = userHeightOffset;
   }
 }, { passive: true });
 
 window.addEventListener('touchmove', (e) => {
-  if (touchStartY !== null && e.touches.length === 1 && (xrSession || camStream)) {
+  if (touchStartY !== null && e.touches.length === 1 && xrSession) {
     const deltaY = e.touches[0].clientY - touchStartY;
     // Drag down (positive deltaY) lowers model; drag up (negative deltaY) raises model
     userHeightOffset = touchStartOffset - (deltaY * 0.0008);
-    userHeightOffset = Math.max(-0.40, Math.min(0.40, userHeightOffset));
+    userHeightOffset = Math.max(-0.80, Math.min(0.40, userHeightOffset));
     updateHeightBadge();
-    if (camStream) modelRoot.position.y = userHeightOffset;
   }
 }, { passive: true });
 
@@ -1250,6 +1264,8 @@ window.addEventListener('touchend', () => {
 
 async function startXRSession(session) {
   xrSession = session;
+  userHeightOffset = 0;
+  updateHeightBadge();
 
   // Pause preview loop & preview mixer so WebXR has exclusive control of loadedFbx + GPU
   renderer.setAnimationLoop(null);
@@ -1288,22 +1304,26 @@ async function startXRSession(session) {
   arReticle.visible = false;
   arScene.add(arReticle);
 
+  const reticleOuterMat = new THREE.MeshBasicMaterial({ color: 0xff6a1a, side: THREE.DoubleSide, transparent: true, opacity: 0.92 });
   const reticleOuter = new THREE.Mesh(
     new THREE.RingGeometry(0.065, 0.08, 36).rotateX(-Math.PI / 2),
-    new THREE.MeshBasicMaterial({ color: 0xff6a1a, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+    reticleOuterMat
   );
   arReticle.add(reticleOuter);
 
+  const reticleInnerMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.95 });
   const reticleInner = new THREE.Mesh(
     new THREE.RingGeometry(0.015, 0.025, 24).rotateX(-Math.PI / 2),
-    new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.95 })
+    reticleInnerMat
   );
   arReticle.add(reticleInner);
 
-  // Move animated fbxWrap into arModelRoot and bind a fresh AnimationMixer directly inside the XR session
+  // Move animated fbxWrap into arModelRoot with full-scale 24cm contact shadow at Y = 0
   const arModelRoot = new THREE.Group();
   arModelRoot.visible = false;
   arModelRoot.add(fbxWrap);
+  const arContactShadow = createContactShadow();
+  arModelRoot.add(arContactShadow);
   arScene.add(arModelRoot);
 
   const arMixer = startClipOnMixer(loadedFbx, activeClip);
@@ -1314,30 +1334,62 @@ async function startXRSession(session) {
   let stableFrames = 0;
   let worldAnchor = null;
   let targetY = 0;
+  let lowestTableY = Infinity;
   let lastHitPose = null;
+  let lastHitTime = 0;
   let lastViewerPose = null;
 
-  function placeGhostAt(pp, vp) {
-    arModelRoot.position.set(pp.x, pp.y + userHeightOffset, pp.z);
+  function placeGhostAt(pp, vp, resetOffset = true) {
+    if (resetOffset) {
+      userHeightOffset = 0;
+      updateHeightBadge();
+    }
     targetY = pp.y;
+    if (lowestTableY === Infinity || pp.y < lowestTableY) {
+      lowestTableY = pp.y;
+    }
+    arModelRoot.position.set(pp.x, pp.y + userHeightOffset, pp.z);
     if (vp) {
       const p = vp.transform.position;
       arModelRoot.rotation.set(0, Math.atan2(p.x - pp.x, p.z - pp.z), 0);
     }
     arModelRoot.visible = true;
-    arReticle.visible = false;
+    // Keep a subtle reticle when aiming at clear desk surfaces so user can re-tap easily
+    reticleOuterMat.opacity = 0.40;
+    reticleInnerMat.opacity = 0.45;
     xrPlaced = true;
 
     statusEl.style.display = 'block';
-    statusEl.innerHTML = 'Ghost placed! Tap table to move, or use <b>▼ LOWER / ▲ RAISE</b> to fix height.';
+    statusEl.innerHTML = 'Ghost placed! Tap clear table to move, or use <b>▼ LOWER / ⬇ SNAP TABLE</b>.';
     setTimeout(() => { if (statusEl && xrPlaced) statusEl.style.display = 'none'; }, 4000);
   }
 
-  // Tap anywhere on camera to immediately place or reposition Ghost flush onto table plane
+  xrSnapToTableCallback = () => {
+    if (!xrPlaced && lastHitPose && (performance.now() - lastHitTime < 1000)) {
+      placeGhostAt(lastHitPose.transform.position, lastViewerPose, true);
+      return;
+    }
+    if (xrPlaced) {
+      if (isFinite(lowestTableY) && lowestTableY < targetY - 0.005 && (targetY - lowestTableY) < 0.55) {
+        targetY = lowestTableY;
+        userHeightOffset = 0;
+        statusEl.textContent = 'Snapped Ghost down to lowest detected table surface!';
+      } else {
+        userHeightOffset = Math.max(-0.80, userHeightOffset - 0.03);
+        statusEl.textContent = `Dropped Ghost down (${Math.round(userHeightOffset * 100)} cm).`;
+      }
+      updateHeightBadge();
+      statusEl.style.display = 'block';
+      setTimeout(() => { if (statusEl && xrSession) statusEl.style.display = 'none'; }, 2000);
+    }
+  };
+
+  // Tap table anywhere in camera to immediately place or reposition Ghost flush onto tabletop
   session.addEventListener('select', () => {
     if (isInteractingWithUI) return;
-    if (lastHitPose) {
-      placeGhostAt(lastHitPose.transform.position, lastViewerPose);
+    if (lastHitPose && (performance.now() - lastHitTime < 500)) {
+      worldAnchor = null;
+      placeGhostAt(lastHitPose.transform.position, lastViewerPose, true);
       if (typeof lastHitPose.createAnchor === 'function') {
         lastHitPose.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
       }
@@ -1348,6 +1400,7 @@ async function startXRSession(session) {
   function cleanupAR() {
     if (cleanedUp) return;
     cleanedUp = true;
+    xrSnapToTableCallback = null;
     arRenderer.setAnimationLoop(null);
     if (hitSource) { try { hitSource.cancel(); } catch (_) {} hitSource = null; }
     if (arMixer) {
@@ -1359,6 +1412,8 @@ async function startXRSession(session) {
 
     xrSession = null;
     ov.style.display = 'none';
+    userHeightOffset = 0;
+    updateHeightBadge();
 
     // Restore fbxWrap back to preview scene and resume preview Salute animation
     modelRoot.add(fbxWrap);
@@ -1395,7 +1450,7 @@ async function startXRSession(session) {
 
   session.requestReferenceSpace('viewer')
     .then(sp => {
-      // Prioritize horizontal planes so we only hit the physical tabletop surface
+      // Request plane hits (with fallback to all hit types if plane-only isn't supported)
       return session.requestHitTestSource({ space: sp, entityTypes: ['plane'] })
         .catch(() => session.requestHitTestSource({ space: sp }));
     })
@@ -1425,6 +1480,29 @@ async function startXRSession(session) {
       const vp = frame.getViewerPose(refSpace);
       if (vp) lastViewerPose = vp;
 
+      // Also inspect WebXR detectedPlanes if supported to find the lowest nearby tabletop plane
+      if (frame.detectedPlanes && vp) {
+        const vpos = vp.transform.position;
+        frame.detectedPlanes.forEach(plane => {
+          if (plane.orientation && plane.orientation !== 'horizontal') return;
+          const pPose = frame.getPose(plane.planeSpace, refSpace);
+          if (!pPose) return;
+          const pp = pPose.transform.position;
+          const horizDist = Math.hypot(pp.x - vpos.x, pp.z - vpos.z);
+          // Only consider planes in desktop reach (< 2.0m) and below camera height
+          if (horizDist < 2.0 && pp.y < vpos.y - 0.08 && pp.y > vpos.y - 1.15) {
+            if (!xrPlaced) {
+              if (pp.y < lowestTableY) lowestTableY = pp.y;
+            } else {
+              const distToGhost = Math.hypot(pp.x - arModelRoot.position.x, pp.z - arModelRoot.position.z);
+              if (distToGhost < 0.85 && pp.y < targetY && (targetY - pp.y) < 0.30) {
+                if (pp.y < lowestTableY) lowestTableY = pp.y;
+              }
+            }
+          }
+        });
+      }
+
       if (hitSource) {
         const hits = frame.getHitTestResults(hitSource);
         let bestHit = null;
@@ -1440,10 +1518,9 @@ async function startXRSession(session) {
           q.set(o.x, o.y, o.z, o.w);
           upVec.set(0, 1, 0).applyQuaternion(q);
 
-          // Find genuine horizontal surface (table/desk)
-          if (upVec.y > 0.82) {
+          // Strict horizontal check (upVec.y > 0.90) rejects slanted boxes, laptop lids, and edges
+          if (upVec.y > 0.90) {
             const py = pose.transform.position.y;
-            // Always select the LOWEST horizontal plane along the ray (true desk surface, NOT clutter/boxes)
             if (py < minPlaneY) {
               minPlaneY = py;
               bestHit = hit;
@@ -1454,50 +1531,63 @@ async function startXRSession(session) {
 
         if (bestPose) {
           lastHitPose = bestPose;
+          lastHitTime = performance.now();
           hitMat.fromArray(bestPose.transform.matrix);
           arReticle.matrix.copy(hitMat);
+          arReticle.visible = true;
 
           const pp = bestPose.transform.position;
 
           if (!xrPlaced) {
-            arReticle.visible = true;
             statusEl.style.display = 'block';
-            statusEl.innerHTML = 'Table surface detected! <b>Tap screen</b> to place Ghost on table.';
+            statusEl.innerHTML = 'Aim ring at <b>CLEAR TABLE</b> &amp; tap to place Ghost.';
 
-            if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.04) {
+            // If we discover a lower table surface during scanning, reset stability countdown so we don't lock high clutter
+            if (pp.y < lastHitPos.y - 0.025) {
+              stableFrames = 1;
+              lowestTableY = pp.y;
+            } else if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.035) {
               stableFrames++;
+              if (pp.y < lowestTableY) lowestTableY = pp.y;
             } else {
               stableFrames = 1;
             }
             lastHitPos.set(pp.x, pp.y, pp.z);
 
-            // Auto-place only after solid continuous table tracking (~2.5s) if user has not tapped yet
-            if (stableFrames >= 150) {
-              placeGhostAt(pp, vp);
+            // Auto-place only after solid continuous flat table tracking (~3s)
+            if (stableFrames >= 180) {
+              placeGhostAt(pp, vp, true);
               if (typeof bestHit.createAnchor === 'function') {
                 bestHit.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
               }
             }
           } else {
-            // Once placed: continuously refine height to true table surface directly below Ghost
-            if (Math.hypot(pp.x - arModelRoot.position.x, pp.z - arModelRoot.position.z) < 0.5) {
+            // Once placed: ONLY allow downward refinement onto a confirmed lower tabletop surface directly near Ghost
+            // NEVER lift targetY upwards onto clutter/boxes/laptops when tilting phone!
+            const distXZ = Math.hypot(pp.x - arModelRoot.position.x, pp.z - arModelRoot.position.z);
+            if (distXZ < 0.40 && pp.y < targetY && (targetY - pp.y) < 0.28) {
               targetY = pp.y;
+              if (pp.y < lowestTableY) lowestTableY = pp.y;
             }
           }
-        } else if (!xrPlaced) {
-          arReticle.visible = false;
-          stableFrames = 0;
-          statusEl.style.display = 'block';
-          statusEl.textContent = 'Scan table surface… move phone slowly.';
+        } else {
+          if (!xrPlaced) {
+            arReticle.visible = false;
+            stableFrames = 0;
+            statusEl.style.display = 'block';
+            statusEl.textContent = 'Point phone at clear tabletop surface…';
+          } else {
+            arReticle.visible = false;
+          }
         }
       }
 
       // Smoothly snap & glue Ghost down flush onto the refined table plane + user offset
       if (xrPlaced) {
         const destY = targetY + userHeightOffset;
-        arModelRoot.position.y += (destY - arModelRoot.position.y) * Math.min(1, dt * 10);
+        arModelRoot.position.y += (destY - arModelRoot.position.y) * Math.min(1, dt * 12);
 
-        // Track spatial anchor if available
+        // Track spatial anchor X/Z only (keep Y locked to lowest table surface + userHeightOffset!)
         if (worldAnchor && frame.trackedAnchors && frame.trackedAnchors.has(worldAnchor)) {
           const anchorPose = frame.getPose(worldAnchor.anchorSpace, refSpace);
           if (anchorPose) {
