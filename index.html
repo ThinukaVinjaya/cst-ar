@@ -1218,13 +1218,12 @@ async function startXRSession(session) {
   let xrPlaced = false;
   let stableFrames = 0;
   let worldAnchor = null;
-  let targetY = 0;
+  let lastHitResult = null;
   let lastHitPose = null;
   let lastHitTime = 0;
   let lastViewerPose = null;
 
-  function placeGhostAt(pp, vp) {
-    targetY = pp.y;
+  function placeGhostAt(pp, vp, hitResult) {
     arModelRoot.position.set(pp.x, pp.y, pp.z);
     if (vp) {
       const p = vp.transform.position;
@@ -1234,19 +1233,25 @@ async function startXRSession(session) {
     arReticle.visible = false;
     xrPlaced = true;
 
+    // Anchor Ghost permanently to this exact real-world table spot and stop hit-testing so Ghost never moves
+    if (hitResult && typeof hitResult.createAnchor === 'function') {
+      hitResult.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
+    }
+    if (hitSource) {
+      try { hitSource.cancel(); } catch (_) {}
+      hitSource = null;
+    }
+
     statusEl.style.display = 'block';
-    statusEl.textContent = 'Ghost locked to table! Walk 360° around.';
+    statusEl.textContent = 'Ghost fixed on table! Walk 360° around.';
     setTimeout(() => { if (statusEl && xrPlaced) statusEl.style.display = 'none'; }, 2500);
   }
 
-  // Tap table anywhere in camera to move Ghost to that exact spot
+  // Allow tap to place immediately while scanning; once fixed on table, Ghost stays locked in place
   session.addEventListener('select', () => {
+    if (xrPlaced) return;
     if (lastHitPose && (performance.now() - lastHitTime < 1500)) {
-      worldAnchor = null;
-      placeGhostAt(lastHitPose.transform.position, lastViewerPose);
-      if (typeof lastHitPose.createAnchor === 'function') {
-        lastHitPose.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
-      }
+      placeGhostAt(lastHitPose.transform.position, lastViewerPose, lastHitResult);
     }
   });
 
@@ -1324,21 +1329,7 @@ async function startXRSession(session) {
       const vp = frame.getViewerPose(refSpace);
       if (vp) lastViewerPose = vp;
 
-      // Check detected horizontal planes after placement to settle onto lowest desk surface under clutter
-      if (xrPlaced && frame.detectedPlanes && vp) {
-        frame.detectedPlanes.forEach(plane => {
-          if (plane.orientation && plane.orientation !== 'horizontal') return;
-          const pPose = frame.getPose(plane.planeSpace, refSpace);
-          if (!pPose) return;
-          const pp = pPose.transform.position;
-          const distToGhost = Math.hypot(pp.x - arModelRoot.position.x, pp.z - arModelRoot.position.z);
-          if (distToGhost < 0.85 && pp.y < targetY - 0.005 && (targetY - pp.y) < 0.35) {
-            targetY = pp.y;
-          }
-        });
-      }
-
-      if (hitSource) {
+      if (!xrPlaced && hitSource) {
         const hits = frame.getHitTestResults(hitSource);
         let bestHit = null;
         let bestPose = null;
@@ -1365,43 +1356,31 @@ async function startXRSession(session) {
         }
 
         if (bestPose) {
+          lastHitResult = bestHit;
           lastHitPose = bestPose;
           lastHitTime = performance.now();
           hitMat.fromArray(bestPose.transform.matrix);
           arReticle.matrix.copy(hitMat);
+          arReticle.visible = true;
 
           const pp = bestPose.transform.position;
+          statusEl.style.display = 'block';
+          statusEl.textContent = 'Table detected! Placing Ghost…';
 
-          if (!xrPlaced) {
-            arReticle.visible = true;
-            statusEl.style.display = 'block';
-            statusEl.textContent = 'Table detected! Placing Ghost…';
-
-            if (stableFrames > 0 && pp.y < lastHitPos.y - 0.04) {
-              stableFrames = 1;
-            } else if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.08) {
-              stableFrames++;
-            } else {
-              stableFrames = 1;
-            }
-            lastHitPos.set(pp.x, pp.y, pp.z);
-
-            // Fast auto-place (~0.25s) as soon as horizontal surface is locked
-            if (stableFrames >= 15) {
-              placeGhostAt(pp, vp);
-              if (typeof bestHit.createAnchor === 'function') {
-                bestHit.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
-              }
-            }
+          if (stableFrames > 0 && pp.y < lastHitPos.y - 0.04) {
+            stableFrames = 1;
+          } else if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.08) {
+            stableFrames++;
           } else {
-            arReticle.visible = false;
-            // After placement, ONLY refine downwards onto lower table surface (never jump up onto clutter)
-            const distXZ = Math.hypot(pp.x - arModelRoot.position.x, pp.z - arModelRoot.position.z);
-            if (distXZ < 0.55 && pp.y < targetY && (targetY - pp.y) < 0.35) {
-              targetY = pp.y;
-            }
+            stableFrames = 1;
           }
-        } else if (!xrPlaced) {
+          lastHitPos.set(pp.x, pp.y, pp.z);
+
+          // Fast auto-place (~0.25s) and immediately lock position onto table
+          if (stableFrames >= 15) {
+            placeGhostAt(pp, vp, bestHit);
+          }
+        } else {
           arReticle.visible = false;
           stableFrames = 0;
           statusEl.style.display = 'block';
@@ -1409,18 +1388,12 @@ async function startXRSession(session) {
         }
       }
 
-      // Smoothly glue Ghost down flush onto the detected table plane
-      if (xrPlaced) {
-        arModelRoot.position.y += (targetY - arModelRoot.position.y) * Math.min(1, dt * 12);
-
-        // Track spatial anchor X/Z only (keep Y settled onto lowest table surface)
-        if (worldAnchor && frame.trackedAnchors && frame.trackedAnchors.has(worldAnchor)) {
-          const anchorPose = frame.getPose(worldAnchor.anchorSpace, refSpace);
-          if (anchorPose) {
-            const ap = anchorPose.transform.position;
-            arModelRoot.position.x = ap.x;
-            arModelRoot.position.z = ap.z;
-          }
+      // Keep Ghost locked rigidly to its spatial anchor on the table as user walks 360° around
+      if (xrPlaced && worldAnchor && frame.trackedAnchors && frame.trackedAnchors.has(worldAnchor)) {
+        const anchorPose = frame.getPose(worldAnchor.anchorSpace, refSpace);
+        if (anchorPose) {
+          const ap = anchorPose.transform.position;
+          arModelRoot.position.set(ap.x, ap.y, ap.z);
         }
       }
     }
