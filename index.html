@@ -728,10 +728,18 @@ const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isAndroid = /Android/i.test(navigator.userAgent);
 
-const hasWebXR = !!(navigator.xr && await Promise.race([
-  navigator.xr.isSessionSupported('immersive-ar').catch(() => false),
-  new Promise(r => setTimeout(() => r(false), 2000))
-]));
+let hasWebXR = !!navigator.xr;
+if (navigator.xr && typeof navigator.xr.isSessionSupported === 'function') {
+  navigator.xr.isSessionSupported('immersive-ar')
+    .then(supported => {
+      hasWebXR = !!supported;
+      updateButtons();
+    })
+    .catch(() => {
+      hasWebXR = false;
+      updateButtons();
+    });
+}
 
 // Configure Google Scene Viewer URL for Android (supports both HTTPS hosting and HTTP LAN fallback)
 if (isAndroid) {
@@ -1395,7 +1403,7 @@ async function startXRSession(session) {
   // Tap table anywhere in camera to immediately place or reposition Ghost flush onto tabletop
   session.addEventListener('select', () => {
     if (isInteractingWithUI) return;
-    if (lastHitPose && (performance.now() - lastHitTime < 500)) {
+    if (lastHitPose && (performance.now() - lastHitTime < 1500)) {
       worldAnchor = null;
       placeGhostAt(lastHitPose.transform.position, lastViewerPose, true);
       if (typeof lastHitPose.createAnchor === 'function') {
@@ -1442,14 +1450,8 @@ async function startXRSession(session) {
   session.addEventListener('end', cleanupAR);
 
   try {
-    try {
-      arRenderer.xr.setReferenceSpaceType('local-floor');
-      await arRenderer.xr.setSession(session);
-    } catch (eFloor) {
-      console.warn('WebXR local-floor unavailable, switching to local reference space:', eFloor);
-      arRenderer.xr.setReferenceSpaceType('local');
-      await arRenderer.xr.setSession(session);
-    }
+    arRenderer.xr.setReferenceSpaceType('local');
+    await arRenderer.xr.setSession(session);
     refSpace = arRenderer.xr.getReferenceSpace();
   } catch (e) {
     console.warn('WebXR setSession failed:', e);
@@ -1458,20 +1460,9 @@ async function startXRSession(session) {
     return false;
   }
 
-  let viewerSpace = null;
-  let upgradedHitSource = false;
-  let framesWithoutHits = 0;
-
+  // Request standard viewer hit-test immediately for fast reticle & surface locking on any tabletop
   session.requestReferenceSpace('viewer')
-    .then(sp => {
-      viewerSpace = sp;
-      // Request plane hits first (with fallback to all hit types if plane-only isn't supported)
-      return session.requestHitTestSource({ space: sp, entityTypes: ['plane'] })
-        .catch(() => {
-          upgradedHitSource = true;
-          return session.requestHitTestSource({ space: sp });
-        });
-    })
+    .then(sp => session.requestHitTestSource({ space: sp }))
     .then(hs => { hitSource = hs; })
     .catch(() => { hitSource = null; });
 
@@ -1536,8 +1527,8 @@ async function startXRSession(session) {
           q.set(o.x, o.y, o.z, o.w);
           upVec.set(0, 1, 0).applyQuaternion(q);
 
-          // Strict horizontal check (upVec.y > 0.90) rejects slanted boxes, laptop lids, and edges
-          if (upVec.y > 0.90) {
+          // Horizontal surface check (upVec.y > 0.85) accepts flat tabletops reliably even with slight tilt
+          if (upVec.y > 0.85) {
             const py = pose.transform.position.y;
             if (py < minPlaneY) {
               minPlaneY = py;
@@ -1548,7 +1539,6 @@ async function startXRSession(session) {
         }
 
         if (bestPose) {
-          framesWithoutHits = 0;
           lastHitPose = bestPose;
           lastHitTime = performance.now();
           hitMat.fromArray(bestPose.transform.matrix);
@@ -1559,13 +1549,13 @@ async function startXRSession(session) {
 
           if (!xrPlaced) {
             statusEl.style.display = 'block';
-            statusEl.innerHTML = 'Aim ring at <b>CLEAR TABLE</b> &amp; tap to place Ghost.';
+            statusEl.innerHTML = 'Table detected! Placing Ghost… (or <b>Tap screen</b>)';
 
-            // If we discover a lower table surface during scanning, reset stability countdown so we don't lock high clutter
-            if (pp.y < lastHitPos.y - 0.025) {
+            // Fast stabilization (~0.4s) with realistic hand-held tolerance, resetting if a lower desk plane is found
+            if (stableFrames > 0 && pp.y < lastHitPos.y - 0.04) {
               stableFrames = 1;
               lowestTableY = pp.y;
-            } else if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.035) {
+            } else if (stableFrames === 0 || Math.hypot(pp.x - lastHitPos.x, pp.y - lastHitPos.y, pp.z - lastHitPos.z) < 0.08) {
               stableFrames++;
               if (pp.y < lowestTableY) lowestTableY = pp.y;
             } else {
@@ -1573,8 +1563,8 @@ async function startXRSession(session) {
             }
             lastHitPos.set(pp.x, pp.y, pp.z);
 
-            // Auto-place only after solid continuous flat table tracking (~3s)
-            if (stableFrames >= 180) {
+            // Auto-place quickly once flat table tracking stabilizes (~0.4s)
+            if (stableFrames >= 24) {
               placeGhostAt(pp, vp, true);
               if (typeof bestHit.createAnchor === 'function') {
                 bestHit.createAnchor().then(a => { worldAnchor = a; }).catch(() => {});
@@ -1584,7 +1574,7 @@ async function startXRSession(session) {
             // Once placed: ONLY allow downward refinement onto a confirmed lower tabletop surface directly near Ghost
             // NEVER lift targetY upwards onto clutter/boxes/laptops when tilting phone!
             const distXZ = Math.hypot(pp.x - arModelRoot.position.x, pp.z - arModelRoot.position.z);
-            if (distXZ < 0.40 && pp.y < targetY && (targetY - pp.y) < 0.28) {
+            if (distXZ < 0.50 && pp.y < targetY && (targetY - pp.y) < 0.35) {
               targetY = pp.y;
               if (pp.y < lowestTableY) lowestTableY = pp.y;
             }
@@ -1593,19 +1583,8 @@ async function startXRSession(session) {
           if (!xrPlaced) {
             arReticle.visible = false;
             stableFrames = 0;
-            framesWithoutHits++;
-            // If plane-only hit-test finds nothing after ~1.5s (e.g. smooth desk), widen to plane+point hit-test
-            if (framesWithoutHits === 90 && !upgradedHitSource && viewerSpace) {
-              upgradedHitSource = true;
-              session.requestHitTestSource({ space: viewerSpace })
-                .then(hs2 => {
-                  if (hitSource) { try { hitSource.cancel(); } catch (_) {} }
-                  hitSource = hs2;
-                })
-                .catch(() => {});
-            }
             statusEl.style.display = 'block';
-            statusEl.textContent = 'Point phone at clear tabletop surface…';
+            statusEl.textContent = 'Move phone slowly over table…';
           } else {
             arReticle.visible = false;
           }
@@ -1647,30 +1626,17 @@ xrBtn.onclick = async () => {
     let session = null;
     try {
       session = await navigator.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['hit-test'],
-        optionalFeatures: ['dom-overlay', 'anchors', 'plane-detection', 'local-floor'],
+        optionalFeatures: ['hit-test', 'dom-overlay', 'anchors', 'plane-detection'],
         domOverlay: { root: ov }
       });
     } catch (e1) {
-      console.warn('WebXR level 1 failed, trying level 2:', e1);
+      console.warn('WebXR level 1 failed, trying basic immersive-ar:', e1);
       try {
         session = await navigator.xr.requestSession('immersive-ar', {
-          optionalFeatures: ['hit-test', 'dom-overlay', 'local-floor'],
-          domOverlay: { root: ov }
+          optionalFeatures: ['hit-test']
         });
       } catch (e2) {
-        console.warn('WebXR level 2 failed, trying level 3:', e2);
-        try {
-          session = await navigator.xr.requestSession('immersive-ar', {
-            requiredFeatures: ['hit-test']
-          });
-        } catch (e3) {
-          try {
-            session = await navigator.xr.requestSession('immersive-ar');
-          } catch (e4) {
-            console.warn('Native WebXR not available:', e4);
-          }
-        }
+        console.warn('Native WebXR not available:', e2);
       }
     }
 
