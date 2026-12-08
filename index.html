@@ -733,9 +733,11 @@ const hasWebXR = !!(navigator.xr && await Promise.race([
   new Promise(r => setTimeout(() => r(false), 2000))
 ]));
 
-// Configure Google Scene Viewer fallback URL (only shown on Android devices without WebXR)
-if (isAndroid && !hasWebXR) {
-  const glbUrl = new URL('models/ghost_salute.glb?v=3', window.location.href).href;
+// Configure Google Scene Viewer URL for Android (supports both HTTPS hosting and HTTP LAN fallback)
+if (isAndroid) {
+  const glbUrl = window.location.protocol === 'https:'
+    ? new URL('models/ghost_salute.glb?v=3', window.location.href).href
+    : 'https://thinukavinjaya.github.io/cst-ar/models/ghost_salute.glb?v=3';
   const fallbackUrl = encodeURIComponent(window.location.href);
   androidSvBtn.href =
     `intent://arvr.google.com/scene-viewer/1.0?file=${encodeURIComponent(glbUrl)}&mode=ar_only&resizable=false&title=Ghost+Salute` +
@@ -749,8 +751,14 @@ function updateButtons() {
     androidSvBtn.style.display = 'none';
     iosBtn.style.display = 'block';
     if (modelReady) note.textContent = 'Tap Open AR camera, scan the real table, and walk 360° around Ghost.';
+  } else if (isAndroid && !hasWebXR) {
+    // On Android without WebXR (e.g. HTTP LAN or non-WebXR browser), launch Google Scene Viewer native AR directly
+    xrBtn.style.display = 'none';
+    androidSvBtn.style.display = 'block';
+    iosBtn.style.display = 'none';
+    if (modelReady) note.textContent = 'Tap Open AR camera, scan the table, and walk 360° around Ghost.';
   } else {
-    // Android, Desktop, or other browsers: always provide active AR button
+    // Android with WebXR, Desktop, or other browsers
     xrBtn.style.display = 'block';
     androidSvBtn.style.display = 'none';
     iosBtn.style.display = 'none';
@@ -1436,23 +1444,33 @@ async function startXRSession(session) {
   try {
     try {
       arRenderer.xr.setReferenceSpaceType('local-floor');
-    } catch (_) {
+      await arRenderer.xr.setSession(session);
+    } catch (eFloor) {
+      console.warn('WebXR local-floor unavailable, switching to local reference space:', eFloor);
       arRenderer.xr.setReferenceSpaceType('local');
+      await arRenderer.xr.setSession(session);
     }
-    await arRenderer.xr.setSession(session);
     refSpace = arRenderer.xr.getReferenceSpace();
   } catch (e) {
+    console.warn('WebXR setSession failed:', e);
     try { await session.end(); } catch (_) {}
     cleanupAR();
-    note.textContent = 'Could not attach WebXR session. Try Camera AR instead.';
-    return;
+    return false;
   }
+
+  let viewerSpace = null;
+  let upgradedHitSource = false;
+  let framesWithoutHits = 0;
 
   session.requestReferenceSpace('viewer')
     .then(sp => {
-      // Request plane hits (with fallback to all hit types if plane-only isn't supported)
+      viewerSpace = sp;
+      // Request plane hits first (with fallback to all hit types if plane-only isn't supported)
       return session.requestHitTestSource({ space: sp, entityTypes: ['plane'] })
-        .catch(() => session.requestHitTestSource({ space: sp }));
+        .catch(() => {
+          upgradedHitSource = true;
+          return session.requestHitTestSource({ space: sp });
+        });
     })
     .then(hs => { hitSource = hs; })
     .catch(() => { hitSource = null; });
@@ -1530,6 +1548,7 @@ async function startXRSession(session) {
         }
 
         if (bestPose) {
+          framesWithoutHits = 0;
           lastHitPose = bestPose;
           lastHitTime = performance.now();
           hitMat.fromArray(bestPose.transform.matrix);
@@ -1574,6 +1593,17 @@ async function startXRSession(session) {
           if (!xrPlaced) {
             arReticle.visible = false;
             stableFrames = 0;
+            framesWithoutHits++;
+            // If plane-only hit-test finds nothing after ~1.5s (e.g. smooth desk), widen to plane+point hit-test
+            if (framesWithoutHits === 90 && !upgradedHitSource && viewerSpace) {
+              upgradedHitSource = true;
+              session.requestHitTestSource({ space: viewerSpace })
+                .then(hs2 => {
+                  if (hitSource) { try { hitSource.cancel(); } catch (_) {} }
+                  hitSource = hs2;
+                })
+                .catch(() => {});
+            }
             statusEl.style.display = 'block';
             statusEl.textContent = 'Point phone at clear tabletop surface…';
           } else {
@@ -1601,6 +1631,7 @@ async function startXRSession(session) {
 
     arRenderer.render(arScene, arCamera);
   });
+  return true;
 }
 
 // ---- Main AR Launch Trigger (Resilient Multi-Mode) ----
@@ -1617,14 +1648,14 @@ xrBtn.onclick = async () => {
     try {
       session = await navigator.xr.requestSession('immersive-ar', {
         requiredFeatures: ['hit-test'],
-        optionalFeatures: ['dom-overlay', 'anchors', 'plane-detection'],
+        optionalFeatures: ['dom-overlay', 'anchors', 'plane-detection', 'local-floor'],
         domOverlay: { root: ov }
       });
     } catch (e1) {
       console.warn('WebXR level 1 failed, trying level 2:', e1);
       try {
         session = await navigator.xr.requestSession('immersive-ar', {
-          optionalFeatures: ['hit-test', 'dom-overlay'],
+          optionalFeatures: ['hit-test', 'dom-overlay', 'local-floor'],
           domOverlay: { root: ov }
         });
       } catch (e2) {
@@ -1644,21 +1675,23 @@ xrBtn.onclick = async () => {
     }
 
     if (session) {
-      startXRSession(session);
-      return;
+      const ok = await startXRSession(session);
+      if (ok) return;
     }
     ov.style.display = 'none';
   }
 
-  // 2. Fallback to Live Camera AR Pass-Through (Universal: works over LAN, HTTP, desktop, mobile!)
+  // 2. On Android, prefer native Google Scene Viewer AR if WebXR failed so Ghost sits on real-world table
+  if (isAndroid && androidSvBtn && androidSvBtn.href && androidSvBtn.href.startsWith('intent:')) {
+    window.location.href = androidSvBtn.href;
+    return;
+  }
+
+  // 3. Fallback to Live Camera AR Pass-Through (Universal for Desktop / non-ARCore browsers)
   try {
     await startCameraAR();
   } catch (camErr) {
     console.error('Camera AR error:', camErr);
-    if (isAndroid && androidSvBtn && androidSvBtn.href && androidSvBtn.href.startsWith('intent:')) {
-      window.location.href = androidSvBtn.href;
-      return;
-    }
     note.textContent = 'Could not open camera: ' + (camErr.message || 'Allow camera permission or host on HTTPS.');
   }
 };
